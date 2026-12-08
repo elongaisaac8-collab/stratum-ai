@@ -51,6 +51,7 @@ class Config:
     commission: float = 0.0010   # 0.10% per side
     slippage: float = 0.0005     # 0.05% per side (on top of commission)
     is_fraction: float = 0.70
+    cash_yield: bool = False     # earn 13-week T-bill rate (^IRX) while flat
 
     @property
     def cost_per_side(self) -> float:
@@ -81,6 +82,22 @@ def load_data(cfg: Config, csv_path: str | None = None) -> pd.DataFrame:
     return df
 
 
+def load_cash_returns(index: pd.DatetimeIndex) -> pd.Series:
+    """
+    Per-interval T-bill return for the open[t] -> open[t+1] interval, using the
+    ^IRX yield known at close[t-1] (shifted, so no lookahead).
+    """
+    import yfinance as yf
+
+    irx = yf.download("^IRX", start=index[0] - pd.Timedelta(days=10),
+                      auto_adjust=False, progress=False)["Close"]
+    if isinstance(irx, pd.DataFrame):
+        irx = irx.iloc[:, 0]
+    rate = (irx / 100.0).reindex(index, method="ffill").shift(1).fillna(0.0)
+    days = pd.Series(index, index=index).diff().shift(-1).dt.days.fillna(0)
+    return ((1.0 + rate) ** (days / 365.0) - 1.0).rename("cash")
+
+
 # --------------------------------------------------------------------------- #
 # Strategy: returns desired exposure (0..1) decided at the CLOSE of each bar.
 # --------------------------------------------------------------------------- #
@@ -98,7 +115,8 @@ def generate_signals(df: pd.DataFrame, cfg: Config) -> pd.Series:
 # --------------------------------------------------------------------------- #
 def run_segment(seg: pd.DataFrame, cost: float) -> dict:
     """
-    seg columns: Open, target (decided at close t).
+    seg columns: Open, target (decided at close t), optional cash (T-bill
+    return of the interval, earned on the un-invested fraction).
     Position held over the open[t] -> open[t+1] interval = target[t-1]  (shift(1)).
     """
     seg = seg.copy()
@@ -114,6 +132,8 @@ def run_segment(seg: pd.DataFrame, cost: float) -> dict:
     cost_ret = turnover * cost    # charged at the open where the fill happens
 
     net = pos * fwd_ret - cost_ret
+    if "cash" in seg:
+        net = net + (1.0 - pos) * seg["cash"].fillna(0.0)
     equity = (1.0 + net).cumprod()
 
     # ---- trade list (entry/exit at opens) ---------------------------------- #
@@ -184,27 +204,34 @@ def main() -> None:
     ap.add_argument("--slow", type=int, default=Config.slow)
     ap.add_argument("--commission", type=float, default=Config.commission)
     ap.add_argument("--slippage", type=float, default=Config.slippage)
+    ap.add_argument("--cash-yield", action="store_true",
+                    help="earn ^IRX T-bill yield while flat (yfinance only)")
     ap.add_argument("--csv", default=None, help="offline OHLC csv instead of yfinance")
     ap.add_argument("--trades-out", default=None, help="write trade list csv here")
     a = ap.parse_args()
-    cfg = Config(a.ticker, a.start, a.end, a.fast, a.slow, a.commission, a.slippage)
+    cfg = Config(a.ticker, a.start, a.end, a.fast, a.slow, a.commission,
+                 a.slippage, cash_yield=a.cash_yield)
 
     df = load_data(cfg, a.csv)
     df["target"] = generate_signals(df, cfg)
+    cols = ["Open", "target"]
+    if cfg.cash_yield:
+        df["cash"] = load_cash_returns(df.index)
+        cols.append("cash")
     usable = df.dropna(subset=["target"])
     split = int(len(usable) * cfg.is_fraction)
     segments = {"IN-SAMPLE": usable.iloc[:split], "OUT-OF-SAMPLE": usable.iloc[split:]}
 
     print(f"\n{cfg.ticker} | SMA({cfg.fast})/SMA({cfg.slow}) long/flat | "
           f"cost/side = {cfg.commission:.2%} comm + {cfg.slippage:.2%} slip "
-          f"= {cfg.cost_per_side:.2%}")
+          f"= {cfg.cost_per_side:.2%} | cash yield: {'^IRX' if cfg.cash_yield else 'none'}")
     print(f"Data: {df.index[0].date()} -> {df.index[-1].date()} ({len(df)} bars); "
           f"usable after warm-up: {len(usable)} bars\n")
 
     all_trades = []
     for name, seg in segments.items():
-        strat = run_segment(seg[["Open", "target"]], cfg.cost_per_side)
-        bench = buy_and_hold(seg[["Open", "target"]], cfg.cost_per_side)
+        strat = run_segment(seg[cols], cfg.cost_per_side)
+        bench = buy_and_hold(seg[cols], cfg.cost_per_side)
         ms, mb = metrics(strat), metrics(bench)
         mb["Trades"] = 1
         table = pd.DataFrame({"Strategy": fmt(ms), "Buy & Hold": fmt(mb)})
